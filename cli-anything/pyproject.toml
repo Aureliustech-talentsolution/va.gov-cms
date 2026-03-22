@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vacms-cli"
+version = "1.0.0"
+description = "Agent-controllable CLI for VA.gov Content Management System"
+requires-python = ">=3.8"
+license = {text = "GPL-2.0+"}
+dependencies = [
+    "click>=8.0",
+]
+
+[project.scripts]
+vacms = "vacms_cli.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["vacms_cli*"]
