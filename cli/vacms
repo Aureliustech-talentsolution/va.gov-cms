@@ -1,0 +1,365 @@
+#!/usr/bin/env bash
+#
+# vacms - VA.gov CMS CLI
+#
+# A unified CLI that wraps Composer, Drush, npm, and shell scripts
+# into a single developer-friendly interface.
+#
+# Usage: vacms <command> [subcommand] [options]
+#
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# --- Output modes ---
+JSON_MODE=false
+VERBOSE_MODE=false
+QUIET_MODE=false
+DRY_RUN=false
+
+# Parse global flags
+ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --json)    JSON_MODE=true ;;
+    --verbose) VERBOSE_MODE=true ;;
+    --quiet)   QUIET_MODE=true ;;
+    --dry-run) DRY_RUN=true ;;
+    *)         ARGS+=("$arg") ;;
+  esac
+done
+set -- "${ARGS[@]:-}"
+
+# --- Helpers ---
+info()  { [[ "$QUIET_MODE" == true ]] || echo "[vacms] $*"; }
+error() { echo "[vacms] ERROR: $*" >&2; }
+debug() { [[ "$VERBOSE_MODE" == true ]] && echo "[vacms] DEBUG: $*" || true; }
+
+run() {
+  debug "Running: $*"
+  if [[ "$DRY_RUN" == true ]]; then
+    echo "[dry-run] $*"
+    return 0
+  fi
+  if [[ "$JSON_MODE" == true ]]; then
+    local start_time end_time exit_code output
+    start_time=$(date +%s)
+    output=$("$@" 2>&1) && exit_code=0 || exit_code=$?
+    end_time=$(date +%s)
+    printf '{"command":"%s","exit_code":%d,"duration_sec":%d,"output":"%s"}\n' \
+      "$*" "$exit_code" "$((end_time - start_time))" \
+      "$(echo "$output" | head -50 | sed 's/"/\\"/g' | tr '\n' ' ')"
+    return "$exit_code"
+  fi
+  "$@"
+}
+
+cd "$PROJECT_ROOT"
+
+# --- Commands ---
+COMMAND="${1:-help}"
+shift || true
+SUB="${1:-}"
+
+case "$COMMAND" in
+
+  # =============================================
+  # SETUP & ENVIRONMENT
+  # =============================================
+  setup)
+    case "$SUB" in
+      db)      info "Syncing database from production..."; run ./scripts/sync-db.sh ;;
+      files)   info "Syncing files from production..."; run ./scripts/sync-files.sh ;;
+      nvm)     info "Installing NVM..."; run ./scripts/install-nvm.sh ;;
+      proxy)   info "Setting up SOCKS proxy..."; run composer va:proxy:socks ;;
+      proxy:test) info "Testing SOCKS proxy..."; run composer va:proxy:socks:test ;;
+      "")
+        info "Full environment setup..."
+        run ddev start
+        run ddev composer install
+        run composer va:theme:compile
+        info "Setup complete. Run 'vacms setup db' to import the database."
+        ;;
+      *) error "Unknown: vacms setup $SUB"; exit 1 ;;
+    esac
+    ;;
+
+  # =============================================
+  # TESTING
+  # =============================================
+  test)
+    case "$SUB" in
+      "")          info "Running all tests..."; run composer va:test ;;
+      all)         info "Running all tests (no-fail)..."; run composer va:test:no-fail ;;
+      fast)        info "Running fast tests..."; run composer va:test:fast ;;
+      unit)        info "Running PHPUnit unit tests..."; run composer va:test:phpunit-unit ;;
+      functional)  info "Running PHPUnit functional tests..."; run composer va:test:phpunit-functional ;;
+      coverage)    info "Running PHPUnit with coverage..."; run composer va:test:phpunit-coverage ;;
+      e2e)         info "Running Cypress tests..."; run composer va:test:cypress ;;
+      e2e:ci)      info "Running Cypress (CI)..."; run composer va:test:cypress-ci ;;
+      e2e:open)    info "Opening Cypress interactive..."; run composer va:test:cypress-interactive ;;
+      e2e:parallel) info "Running Cypress parallel..."; run composer va:test:cypress-parallel ;;
+      status)      info "Checking Drupal status..."; run composer va:test:status-error ;;
+      gql)         info "Testing GraphQL export..."; run composer va:test:content-build-gql ;;
+      cer)         info "Checking entity references..."; run composer va:test:check-cer ;;
+      revlogs)
+        info "Checking revision logs..."
+        run composer va:test:check-node-revision-logs
+        run composer va:test:check-taxonomy-revision-logs
+        ;;
+      perf)        info "Running performance tests..."; run composer va:test:scaling_performance ;;
+      *) error "Unknown: vacms test $SUB"; exit 1 ;;
+    esac
+    ;;
+
+  # =============================================
+  # LINTING & CODE QUALITY
+  # =============================================
+  lint)
+    case "$SUB" in
+      "")
+        info "Running all linters..."
+        run composer va:test:lint-php
+        run composer va:test:php_codesniffer
+        run composer va:test:phpstan
+        run composer va:test:eslint
+        run composer va:test:stylelint-modules
+        run composer va:test:stylelint-themes
+        ;;
+      php)         info "Linting PHP syntax..."; run composer va:test:lint-php ;;
+      phpcs)       info "Running PHP CodeSniffer..."; run composer va:test:php_codesniffer ;;
+      phpstan)     info "Running PHPStan..."; run composer va:test:phpstan ;;
+      js)          info "Running ESLint..."; run composer va:test:eslint ;;
+      css)         info "Running StyleLint (modules)..."; run composer va:test:stylelint-modules ;;
+      css:themes)  info "Running StyleLint (themes)..."; run composer va:test:stylelint-themes ;;
+      fix)         info "Auto-fixing PHP code style..."; run composer va:phpcbf ;;
+      *) error "Unknown: vacms lint $SUB"; exit 1 ;;
+    esac
+    ;;
+
+  # =============================================
+  # BUILD & COMPILE
+  # =============================================
+  build)
+    case "$SUB" in
+      "")
+        info "Building theme + JS assets..."
+        run composer va:theme:compile
+        run npm run build
+        ;;
+      theme)   info "Compiling VA.gov Claro theme..."; run composer va:theme:compile ;;
+      js)      info "Building JavaScript..."; run npm run build:js ;;
+      js:dev)  info "Building JavaScript (dev)..."; run npm run build:js-dev ;;
+      web)     info "Running content-build..."; run composer va:web:build ;;
+      next)    info "Building Next.js server..."; run composer va:next:build ;;
+      *) error "Unknown: vacms build $SUB"; exit 1 ;;
+    esac
+    ;;
+
+  # =============================================
+  # WATCH (file watchers)
+  # =============================================
+  watch)
+    case "$SUB" in
+      ""|theme)  info "Watching theme for changes..."; run composer va:theme:watch ;;
+      js)        info "Watching JS for changes..."; run npm run watch:js ;;
+      *) error "Unknown: vacms watch $SUB"; exit 1 ;;
+    esac
+    ;;
+
+  # =============================================
+  # DATABASE & CONTENT
+  # =============================================
+  db)
+    case "$SUB" in
+      sync)      info "Syncing database..."; run ./scripts/sync-db.sh ;;
+      sync:eks)  info "Syncing database (EKS)..."; run ./scripts/sync-db-eks.sh ;;
+      export)    info "Exporting database..."; run ddev drush sql-dump --result-file ;;
+      import)
+        shift
+        FILE="${1:?Usage: vacms db import <file>}"
+        info "Importing database from $FILE..."
+        run ddev drush sql-cli < "$FILE"
+        ;;
+      *) error "Unknown: vacms db $SUB. Try: sync, sync:eks, export, import"; exit 1 ;;
+    esac
+    ;;
+
+  migrate)
+    case "$SUB" in
+      sync)  info "Syncing migration config..."; run composer va:migrate:sync ;;
+      *)     error "Unknown: vacms migrate $SUB"; exit 1 ;;
+    esac
+    ;;
+
+  # =============================================
+  # CONTENT RELEASE & DEPLOY
+  # =============================================
+  content)
+    shift || true
+    SUB2="${1:-}"
+    case "$SUB" in
+      release)
+        case "$SUB2" in
+          "")       info "Requesting content release..."; run ddev drush va-gov-content-release:request:submit ;;
+          state)    info "Getting release state..."; run ddev drush va-gov:content-release:get-state ;;
+          reset)    info "Resetting release state..."; run ddev drush va-gov:content-release:reset-state ;;
+          advance)  info "Advancing release state..."; run ddev drush va-gov:content-release:advance-state ;;
+          *) error "Unknown: vacms content release $SUB2"; exit 1 ;;
+        esac
+        ;;
+      *) error "Unknown: vacms content $SUB"; exit 1 ;;
+    esac
+    ;;
+
+  deploy)
+    case "$SUB" in
+      mode)
+        shift || true
+        MODE_SUB="${1:-}"
+        case "$MODE_SUB" in
+          "")    info "Checking deploy mode..."; run ddev drush va-gov:get-deploy-mode ;;
+          on)    info "Enabling deploy mode..."; run ddev drush va-gov:enable-deploy-mode ;;
+          off)   info "Disabling deploy mode..."; run ddev drush va-gov:disable-deploy-mode ;;
+          *) error "Unknown: vacms deploy mode $MODE_SUB"; exit 1 ;;
+        esac
+        ;;
+      *) error "Unknown: vacms deploy $SUB. Try: mode, mode on, mode off"; exit 1 ;;
+    esac
+    ;;
+
+  # =============================================
+  # DRUSH PASS-THROUGH
+  # =============================================
+  drush|dr)
+    info "drush $*"
+    run ddev drush "$@"
+    ;;
+
+  # =============================================
+  # UTILITIES & DEBUG
+  # =============================================
+  status)
+    info "System status..."
+    run ddev drush status
+    run ddev drush va-gov:get-deploy-mode
+    ;;
+
+  cc)
+    info "Clearing cache..."
+    run ddev drush cache:rebuild
+    ;;
+
+  perms)
+    case "$SUB" in
+      fix)  info "Fixing file permissions..."; run ./scripts/autofix_drupal_perms.sh ;;
+      *)    error "Unknown: vacms perms $SUB. Try: fix"; exit 1 ;;
+    esac
+    ;;
+
+  precommit)
+    info "Running pre-commit checks..."
+    run ./scripts/precommit.sh
+    ;;
+
+  metrics)
+    info "Sending metrics to DataDog..."
+    run ddev drush va-gov:metrics:send
+    ;;
+
+  openapi)
+    info "Generating OpenAPI spec..."
+    run ./scripts/generate-open-spec.sh
+    ;;
+
+  # =============================================
+  # GITHUB & CI
+  # =============================================
+  gh)
+    case "$SUB" in
+      dispatch)  shift; run ddev drush va-gov-github:api-client:repository-dispatch "$@" ;;
+      workflow)  shift; run ddev drush va-gov-github:api-client:workflow-dispatch "$@" ;;
+      runs)      run ddev drush va-gov-github:api-client:workflow-runs ;;
+      prs)       run ddev drush va-gov-github:api-client:search-pull-requests ;;
+      issues)    run ddev drush va-gov-github:api-client:search-issues ;;
+      *) error "Unknown: vacms gh $SUB. Try: dispatch, workflow, runs, prs, issues"; exit 1 ;;
+    esac
+    ;;
+
+  # =============================================
+  # BENCHMARKS
+  # =============================================
+  bench)
+    case "$SUB" in
+      siege)          info "Running Siege load test..."; run ./scripts/benchmarks/siege.sh ;;
+      crawl)          info "Crawling site..."; run ./scripts/benchmarks/wget_spider.sh ;;
+      access-log)     info "Dumping access log paths..."; run ./scripts/benchmarks/dump_access_log_request_paths.sh ;;
+      build:parallel) info "Parallel build benchmark..."; run ./scripts/benchmarks/frontend_build/parallel_frontend_build.sh ;;
+      build:seq)      info "Sequential build benchmark..."; run ./scripts/benchmarks/frontend_build/sequential_frontend_build.sh ;;
+      *) error "Unknown: vacms bench $SUB. Try: siege, crawl, access-log, build:parallel, build:seq"; exit 1 ;;
+    esac
+    ;;
+
+  # =============================================
+  # ALIASES
+  # =============================================
+  ck) run "$0" lint phpcs "$@" ;;
+  fe) run "$0" build theme "$@" ;;
+  tf) run "$0" test fast "$@" ;;
+  tu) run "$0" test unit "$@" ;;
+  te) run "$0" test e2e "$@" ;;
+
+  # =============================================
+  # HELP
+  # =============================================
+  help|-h|--help)
+    cat <<'HELP'
+vacms - VA.gov CMS CLI
+
+USAGE:
+  vacms <command> [subcommand] [flags]
+
+COMMANDS:
+  setup [db|files|nvm|proxy]       Environment setup
+  test [fast|unit|functional|e2e]  Run tests
+  lint [php|phpcs|phpstan|js|css]  Code quality checks
+  build [theme|js|web|next]        Build assets
+  watch [theme|js]                 File watchers
+  db [sync|export|import]          Database operations
+  content release [state|reset]    Content release management
+  deploy mode [on|off]             Deploy mode control
+  drush <cmd>                      Drush pass-through
+  gh [dispatch|workflow|runs|prs]  GitHub integration
+  bench [siege|crawl]              Performance benchmarks
+  status                           System status overview
+  cc                               Clear all caches
+  precommit                        Run pre-commit checks
+  help                             Show this help
+
+ALIASES:
+  dr  → drush       ck → lint phpcs     fe → build theme
+  tf  → test fast   tu → test unit      te → test e2e
+
+FLAGS:
+  --json       Machine-readable JSON output
+  --verbose    Extended output
+  --quiet      Suppress non-error output
+  --dry-run    Show commands without executing
+
+EXAMPLES:
+  vacms setup                  # Bootstrap local environment
+  vacms test fast              # Quick quality checks
+  vacms lint phpcs --json      # Code standards (JSON output)
+  vacms db sync                # Pull production database
+  vacms drush cr               # Clear cache
+  vacms content release state  # Check release pipeline
+HELP
+    ;;
+
+  *)
+    error "Unknown command: $COMMAND"
+    echo "Run 'vacms help' for usage."
+    exit 1
+    ;;
+esac
